@@ -21,6 +21,7 @@ from blsl.tarverify import (
     PAX_FORMAT,
     get_chunks,
     main,
+    make_arcname,
     move_to_trash,
     next_chunk_number,
     parse_args,
@@ -2021,3 +2022,93 @@ class TestFileSystemFull:
         except SystemExit as e:
             return type('FakeResult', (), {'returncode': e.code})()
 
+
+
+# ======================================================================
+# --no-prefix
+# ======================================================================
+
+class TestNoPrefix:
+    def _run(self, *args):
+        try:
+            return main(list(args))
+        except SystemExit as e:
+            return e.code
+
+    def test_parse_args_flag(self):
+        assert parse_args(['-f', 't', '-t', 'x', 'i']).no_prefix is False
+        assert parse_args(['-f', 't', '-t', 'x', '--no-prefix', 'i']).no_prefix is True
+
+    def test_make_arcname(self):
+        assert make_arcname('/x/test/a/1', '/x/test', True) == 'test/a/1'
+        assert make_arcname('/x/test/a/1', '/x/test/', True) == 'test/a/1'
+        assert make_arcname('/x/test/a/1', '/x/test', False) == 'x/test/a/1'
+
+    def test_resolve_disk_path(self):
+        assert resolve_disk_path('test/a/1', ['/x/test'], True) == '/x/test/a/1'
+        assert resolve_disk_path('./test/a/1', ['/x/test'], True) == '/x/test/a/1'
+        assert resolve_disk_path('test', ['/x/test/'], True) == '/x/test'
+        assert resolve_disk_path('test/a', ['/x/other', '/y/test'], True) == '/y/test/a'
+        assert resolve_disk_path('x/test/a/1', ['/x/test'], True) is None
+        assert resolve_disk_path('a/1', ['/x/test'], True) is None
+        assert resolve_disk_path('', ['/x/test'], True) is None
+        # basename prefix must match a whole component
+        assert resolve_disk_path('testing/a', ['/x/test'], True) is None
+
+    def test_roundtrip_tar_layout(self, tmp_path):
+        tar = os.path.join(tmp_path, 'tar')
+        trash = os.path.join(tmp_path, 'trash')
+        src = os.path.join(tmp_path, 'test')
+        _write_file(os.path.join(src, 'a', '1'), 'one')
+        _write_file(os.path.join(src, 'b.txt'), 'bee')
+        _symlink('b.txt', os.path.join(src, 'link'))
+
+        rc = self._run('-f', tar, '-t', trash, '--no-prefix', src)
+        assert rc == 3
+        names = sorted(m.name for m in
+                       _tar_members(os.path.join(tar, 'chunk_0000.tar')))
+        assert names == ['test/a/1', 'test/b.txt', 'test/link']
+
+        rc = self._run('-f', tar, '-t', trash, '--no-prefix', src)
+        assert rc == 0
+        assert not os.path.exists(os.path.join(src, 'a', '1'))
+        assert not os.path.exists(os.path.join(src, 'b.txt'))
+        assert not os.path.lexists(os.path.join(src, 'link'))
+        rel = src.lstrip('/')
+        assert os.path.isfile(os.path.join(trash, rel, 'a', '1'))
+        assert os.path.isfile(os.path.join(trash, rel, 'b.txt'))
+        assert os.path.islink(os.path.join(trash, rel, 'link'))
+
+    def test_verifies_externally_made_tar(self, tmp_path):
+        tar = os.path.join(tmp_path, 'tar')
+        trash = os.path.join(tmp_path, 'trash')
+        src = os.path.join(tmp_path, 'test')
+        os.makedirs(tar)
+        _write_file(os.path.join(src, 'a', '1'), 'one')
+        subprocess.run(['tar', 'cf', os.path.join(tar, 'external.tar'),
+                        '-C', tmp_path, 'test'], check=True)
+
+        rc = self._run('-f', tar, '-t', trash, '--no-prefix', src)
+        assert rc == 0
+        assert not os.path.exists(os.path.join(src, 'a', '1'))
+        assert os.path.isfile(os.path.join(trash, src.lstrip('/'), 'a', '1'))
+
+    def test_prefixed_tar_not_verified_with_no_prefix(self, tmp_path):
+        tar = os.path.join(tmp_path, 'tar')
+        trash = os.path.join(tmp_path, 'trash')
+        src = os.path.join(tmp_path, 'test')
+        _write_file(os.path.join(src, 'f'), 'x')
+        assert self._run('-f', tar, '-t', trash, src) == 3
+        # absolute-prefixed members don't resolve under --no-prefix,
+        # so the file is kept and archived again
+        assert self._run('-f', tar, '-t', trash, '--no-prefix', src) == 3
+        assert os.path.exists(os.path.join(src, 'f'))
+
+    def test_duplicate_basenames_rejected(self, tmp_path):
+        tar = os.path.join(tmp_path, 'tar')
+        trash = os.path.join(tmp_path, 'trash')
+        a = os.path.join(tmp_path, 'a', 'test')
+        b = os.path.join(tmp_path, 'b', 'test')
+        os.makedirs(a)
+        os.makedirs(b)
+        assert self._run('-f', tar, '-t', trash, '--no-prefix', a, b) == 1

@@ -61,13 +61,37 @@ def parse_args(argv=None):
              'Files larger than this get their own chunk.'
     )
     parser.add_argument(
+        '--no-prefix', action='store_true',
+        help='Store members relative to the parent of each input directory, '
+             'so each input directory\'s basename is the root of the tar '
+             '(e.g. input /x/test gives members test/a/1, not x/test/a/1). '
+             'Input directory basenames must be unique.'
+    )
+    parser.add_argument(
         'input', nargs='+',
         help='Input directories to archive'
     )
     return parser.parse_args(argv)
 
 
-def resolve_disk_path(member_name, input_dirs):
+def _normalise_member_name(member_name):
+    name = member_name
+    while name.startswith('./'):
+        name = name[2:]
+    return name.rstrip('/')
+
+
+def resolve_disk_path(member_name, input_dirs, no_prefix=False):
+    if no_prefix:
+        name = _normalise_member_name(member_name)
+        if not name or name.startswith('/'):
+            return None
+        root = name.split('/', 1)[0]
+        for d in input_dirs:
+            nd = d.rstrip('/')
+            if root == os.path.basename(nd):
+                return os.path.join(os.path.dirname(nd), name)
+        return None
     abs_path = '/' + member_name
     for d in input_dirs:
         nd = d.rstrip('/')
@@ -184,7 +208,15 @@ def prune_excluded(dirpath, dirnames, excluded_real):
         dirnames.remove(d)
 
 
-def phase1_verify(tar_dir, trash_dir, input_dirs, timeout, start_time):
+def make_arcname(full_path, input_dir, no_prefix=False):
+    if no_prefix:
+        parent = os.path.dirname(input_dir.rstrip('/'))
+        return os.path.relpath(full_path, parent)
+    return full_path.lstrip('/')
+
+
+def phase1_verify(tar_dir, trash_dir, input_dirs, timeout, start_time,
+                  no_prefix=False):
     for chunk_path in get_chunks(tar_dir):
         try:
             tf = tarfile.open(chunk_path, 'r')
@@ -196,7 +228,7 @@ def phase1_verify(tar_dir, trash_dir, input_dirs, timeout, start_time):
                 if timeout_exceeded(timeout, start_time):
                     return False
 
-                disk_path = resolve_disk_path(member.name, input_dirs)
+                disk_path = resolve_disk_path(member.name, input_dirs, no_prefix)
                 if disk_path is None:
                     member = tf.next()
                     continue
@@ -216,7 +248,7 @@ def phase1_verify(tar_dir, trash_dir, input_dirs, timeout, start_time):
 
 
 def phase2_append(tar_dir, trash_dir, input_dirs, timeout, start_time,
-                  max_chunk_size=None):
+                  max_chunk_size=None, no_prefix=False):
     excluded_real = set()
     for d in (trash_dir, tar_dir):
         try:
@@ -252,7 +284,7 @@ def phase2_append(tar_dir, trash_dir, input_dirs, timeout, start_time,
                     full_d = os.path.join(dirpath, d)
                     if os.path.islink(full_d):
                         dirnames.remove(d)
-                        arcname = full_d.lstrip('/')
+                        arcname = make_arcname(full_d, input_dir, no_prefix)
                         try:
                             tf.add(full_d, arcname=arcname, recursive=False)
                             any_added = True
@@ -267,7 +299,7 @@ def phase2_append(tar_dir, trash_dir, input_dirs, timeout, start_time,
                                      chunk_num)
                         return (False, any_added)
                     full_f = os.path.join(dirpath, f)
-                    arcname = full_f.lstrip('/')
+                    arcname = make_arcname(full_f, input_dir, no_prefix)
                     try:
                         if os.path.islink(full_f) or os.path.isfile(full_f):
                             file_size = os.path.getsize(full_f) if os.path.isfile(full_f) else 0
@@ -338,14 +370,31 @@ def main(argv=None):
         except OSError:
             pass
 
+    if args.no_prefix:
+        seen = {}
+        for d in input_dirs:
+            base = os.path.basename(d.rstrip('/'))
+            if not base:
+                print(f'error: --no-prefix cannot be used with input '
+                      f'directory {d}', file=sys.stderr)
+                sys.exit(1)
+            if base in seen:
+                print(f'error: --no-prefix requires unique input directory '
+                      f'basenames: {seen[base]} and {d} are both {base!r}',
+                      file=sys.stderr)
+                sys.exit(1)
+            seen[base] = d
+
     os.makedirs(trash_dir, exist_ok=True)
 
-    ok1 = phase1_verify(tar_dir, trash_dir, input_dirs, timeout, start_time)
+    ok1 = phase1_verify(tar_dir, trash_dir, input_dirs, timeout, start_time,
+                        args.no_prefix)
     if not ok1:
         sys.exit(2)
 
     ok2, any_added = phase2_append(tar_dir, trash_dir, input_dirs, timeout,
-                                    start_time, args.max_chunk_size)
+                                    start_time, args.max_chunk_size,
+                                    args.no_prefix)
     if not ok2:
         sys.exit(2)
     if any_added:
