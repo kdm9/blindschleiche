@@ -397,6 +397,12 @@ def main(argv=None):
                                     args.no_prefix)
     if not ok2:
         sys.exit(2)
+
+    ok1 = phase1_verify(tar_dir, trash_dir, input_dirs, timeout, start_time,
+                        args.no_prefix)
+    if not ok1:
+        sys.exit(2)
+
     if any_added:
         sys.exit(3)
 
