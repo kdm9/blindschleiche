@@ -30,6 +30,7 @@ from blsl.tarverify import (
     phase2_append,
     prune_excluded,
     resolve_disk_path,
+    salvage_tmp_chunks,
     stream_compare,
     timeout_exceeded,
     verify_member,
@@ -1641,7 +1642,8 @@ class TestSubprocessIntegration:
 
         r = self._run('-f', tar, '-t', trash, src)
         assert r.returncode == 3
-        assert os.path.isfile(orphan)
+        # no whole member in it, so salvage deletes it
+        assert not os.path.exists(orphan)
 
         r2 = self._run('-f', tar, '-t', trash, src)
         assert r2.returncode == 0
@@ -2112,3 +2114,181 @@ class TestNoPrefix:
         os.makedirs(a)
         os.makedirs(b)
         assert self._run('-f', tar, '-t', trash, '--no-prefix', a, b) == 1
+
+
+# ======================================================================
+# truncated chunks (e.g. left behind by a run killed at walltime)
+# ======================================================================
+
+class TestTruncatedChunks:
+    def _make_truncated(self, tmp_path, tar_name):
+        """Archive two files, then truncate the tar partway through the
+        second file's data. Returns (tar_dir, trash, src, first, second)."""
+        tar = os.path.join(tmp_path, 'tar')
+        trash = os.path.join(tmp_path, 'trash')
+        src = os.path.join(tmp_path, 'input')
+        first = os.path.join(src, 'a_first.bin')
+        second = os.path.join(src, 'b_second.bin')
+        _write_file(first, b'A' * 5000)
+        _write_file(second, b'B' * 200000)
+        os.makedirs(tar)
+        tar_path = os.path.join(tar, tar_name)
+        _make_tar(tar_path, [(first.lstrip('/'), first),
+                             (second.lstrip('/'), second)])
+        with open(tar_path, 'r+b') as fh:
+            fh.truncate(100000)
+        return tar, trash, src, first, second
+
+    def test_orphaned_tmp_chunk_not_verified(self, tmp_path):
+        tar, trash, src, first, second = self._make_truncated(
+            tmp_path, '.tmp_chunk_abc123.tar')
+        assert list(get_chunks(tar)) == []
+        assert phase1_verify(tar, trash, [src], None, time.monotonic()) is True
+        assert os.path.isfile(first)
+        assert os.path.isfile(second)
+
+    def test_truncated_chunk_does_not_crash(self, tmp_path):
+        tar, trash, src, first, second = self._make_truncated(
+            tmp_path, 'chunk_0000.tar')
+        assert phase1_verify(tar, trash, [src], None, time.monotonic()) is True
+        # first member is intact in the tar, so it is verified and trashed
+        assert not os.path.exists(first)
+        # second member is truncated, so it must stay on disk
+        assert os.path.isfile(second)
+
+    def test_truncated_chunk_main_rearchives(self, tmp_path):
+        tar, trash, src, first, second = self._make_truncated(
+            tmp_path, 'chunk_0000.tar')
+        with pytest.raises(SystemExit) as e:
+            main(['-f', tar, '-t', trash, src])
+        assert e.value.code == 3  # second file re-archived
+        assert not os.path.exists(second)
+        with tarfile.open(os.path.join(tar, 'chunk_0001.tar')) as tf:
+            assert tf.extractfile(second.lstrip('/')).read() == b'B' * 200000
+
+    def test_phase2_timeout_after_adding_files(self, tmp_path, monkeypatch):
+        tar = os.path.join(tmp_path, 'tar')
+        trash = os.path.join(tmp_path, 'trash')
+        src = os.path.join(tmp_path, 'input')
+        _write_file(os.path.join(src, 'a.txt'), 'a')
+        _write_file(os.path.join(src, 'b.txt'), 'b')
+        # time out on the second file, after the first has been added
+        calls = iter([False, True])
+        monkeypatch.setattr('blsl.tarverify.timeout_exceeded',
+                            lambda *a: next(calls, True))
+        ok, added = phase2_append(tar, trash, [src], 1, time.monotonic())
+        assert ok is False
+        assert added is True
+        assert os.listdir(tar) == ['chunk_0000.tar']
+        assert len(_tar_members(os.path.join(tar, 'chunk_0000.tar'))) == 1
+
+
+class TestSalvageTmpChunks:
+    def _setup(self, tmp_path):
+        tar = os.path.join(tmp_path, 'tar')
+        trash = os.path.join(tmp_path, 'trash')
+        src = os.path.join(tmp_path, 'input')
+        os.makedirs(tar)
+        return tar, trash, src
+
+    def _tmp_tar(self, tar, files, truncate_at=None):
+        tmp = os.path.join(tar, '.tmp_chunk_x.tar')
+        _make_tar(tmp, [(f.lstrip('/'), f) for f in files])
+        if truncate_at is not None:
+            with open(tmp, 'r+b') as fh:
+                fh.truncate(truncate_at)
+        return tmp
+
+    def test_truncated_mid_data_keeps_whole_members(self, tmp_path):
+        tar, trash, src = self._setup(tmp_path)
+        a = os.path.join(src, 'a.bin')
+        b = os.path.join(src, 'b.bin')
+        _write_file(a, b'A' * 5000)
+        _write_file(b, b'B' * 200000)
+        tmp = self._tmp_tar(tar, [a, b], truncate_at=100000)
+
+        salvage_tmp_chunks(tar)
+        assert not os.path.exists(tmp)
+        chunk = os.path.join(tar, 'chunk_0000.tar')
+        # fully readable to the end, with only the whole member
+        with tarfile.open(chunk) as tf:
+            assert tf.getnames() == [a.lstrip('/')]
+            assert tf.extractfile(a.lstrip('/')).read() == b'A' * 5000
+        r = subprocess.run(['tar', '-tf', chunk], capture_output=True)
+        assert r.returncode == 0
+
+    def test_truncated_in_header(self, tmp_path):
+        tar, trash, src = self._setup(tmp_path)
+        a = os.path.join(src, 'a.bin')
+        b = os.path.join(src, 'b.bin')
+        _write_file(a, b'A' * 1000)
+        _write_file(b, b'B' * 1000)
+        tmp = self._tmp_tar(tar, [a, b])
+        with tarfile.open(tmp) as tf:
+            first = tf.next()
+        a_end = first.offset_data + 1024
+        with open(tmp, 'r+b') as fh:
+            fh.truncate(a_end + 300)  # inside b's (pax) header
+        salvage_tmp_chunks(tar)
+        with tarfile.open(os.path.join(tar, 'chunk_0000.tar')) as tf:
+            assert tf.getnames() == [a.lstrip('/')]
+
+    def test_nested_tar_member(self, tmp_path):
+        """A truncated member that is itself a tar must not be mistaken for
+        outer members."""
+        tar, trash, src = self._setup(tmp_path)
+        a = os.path.join(src, 'a.bin')
+        inner_src = os.path.join(tmp_path, 'inner_src')
+        for i in range(5):
+            _write_file(os.path.join(inner_src, f'i{i}.bin'), bytes([i]) * 3000)
+        inner = os.path.join(src, 'inner.tar')
+        os.makedirs(src, exist_ok=True)
+        _make_tar(inner, [(f'i{i}.bin', os.path.join(inner_src, f'i{i}.bin'))
+                          for i in range(5)])
+        _write_file(a, b'A' * 1000)
+        full = self._tmp_tar(tar, [a, inner])
+        size = os.path.getsize(full)
+        with open(full, 'r+b') as fh:
+            fh.truncate(size - 10240 - 4000)  # inside the inner tar's data
+
+        with pytest.raises(SystemExit) as e:
+            main(['-f', tar, '-t', trash, src])
+        assert e.value.code == 3
+        with tarfile.open(os.path.join(tar, 'chunk_0000.tar')) as tf:
+            assert tf.getnames() == [a.lstrip('/')]
+        assert not os.path.exists(a)
+        assert not os.path.exists(inner)
+        with tarfile.open(os.path.join(tar, 'chunk_0001.tar')) as tf:
+            assert tf.getnames() == [inner.lstrip('/')]
+
+    def test_complete_tmp_chunk_salvaged_whole(self, tmp_path):
+        """Killed after the tar was closed but before the rename."""
+        tar, trash, src = self._setup(tmp_path)
+        files = [os.path.join(src, f'f{i}.txt') for i in range(3)]
+        for f in files:
+            _write_file(f, f)
+        self._tmp_tar(tar, files)
+        with pytest.raises(SystemExit) as e:
+            main(['-f', tar, '-t', trash, src])
+        assert e.value.code == 0
+        assert os.listdir(tar) == ['chunk_0000.tar']
+        assert not any(os.path.exists(f) for f in files)
+
+    def test_numbered_after_existing_chunks(self, tmp_path):
+        tar, trash, src = self._setup(tmp_path)
+        a = os.path.join(src, 'a.txt')
+        b = os.path.join(src, 'b.txt')
+        _write_file(a, 'a')
+        _write_file(b, 'b')
+        _make_tar(os.path.join(tar, 'chunk_0000.tar'), [(a.lstrip('/'), a)])
+        self._tmp_tar(tar, [b])
+        salvage_tmp_chunks(tar)
+        assert sorted(os.listdir(tar)) == ['chunk_0000.tar', 'chunk_0001.tar']
+
+    def test_empty_and_garbage_removed(self, tmp_path):
+        tar, trash, src = self._setup(tmp_path)
+        _write_file(os.path.join(tar, '.tmp_chunk_a.tar'), b'')
+        _write_file(os.path.join(tar, '.tmp_chunk_b.tar'), b'not a tar' * 100)
+        _write_file(os.path.join(tar, '.tmp_chunk_c.tar'), b'\0' * 300)
+        salvage_tmp_chunks(tar)
+        assert os.listdir(tar) == []

@@ -22,6 +22,7 @@ import time
 
 CHUNK_RE = re.compile(r'^chunk_(\d+)\.tar$')
 CHUNK_FMT = 'chunk_{:04d}.tar'
+TMP_PREFIX = '.tmp_chunk_'
 COPY_BUFSIZE = 64 * 1024
 PAX_FORMAT = tarfile.PAX_FORMAT
 SIZE_SUFFIXES = {
@@ -131,7 +132,8 @@ def verify_member(tf, member, disk_path):
         try:
             with open(disk_path, 'rb') as fh_disk:
                 return stream_compare(fh_tar, fh_disk)
-        except OSError:
+        except (OSError, tarfile.TarError):
+            # tarfile.ReadError here means the chunk is truncated
             return False
 
     if member.issym():
@@ -183,6 +185,9 @@ def get_chunks(tar_dir):
     for entry in os.listdir(tar_dir):
         if not entry.endswith(".tar"):
             continue
+        # partially-written chunk from an interrupted run; never complete
+        if entry.startswith(TMP_PREFIX):
+            continue
         m = CHUNK_RE.match(entry)
         if m:
             chunks.append((int(m.group(1)), entry))
@@ -215,6 +220,88 @@ def make_arcname(full_path, input_dir, no_prefix=False):
     return full_path.lstrip('/')
 
 
+def iter_members(tf, chunk_path):
+    """Yield members of tf, stopping with a warning if the chunk is corrupt
+    or truncated (e.g. written by a run that was killed)."""
+    while True:
+        try:
+            member = tf.next()
+        except (tarfile.TarError, OSError) as e:
+            print(f'warning: stopped reading damaged chunk {chunk_path}: {e}',
+                  file=sys.stderr)
+            return
+        if member is None:
+            return
+        yield member
+
+
+def _complete_prefix_length(path):
+    """Return (byte length, member count) of the longest prefix of the tar at
+    path made of whole members.
+
+    Walks headers forward from the start: tarfile seeks over member data, so
+    this costs one 512-byte read per member, not a read of the whole file.
+    (Scanning backwards is not reliable, because a member that is itself an
+    uncompressed tar has headers on the same 512-byte grid.)
+    """
+    file_size = os.path.getsize(path)
+    end = 0
+    n = 0
+    with open(path, 'rb') as fh:
+        try:
+            tf = tarfile.open(fileobj=fh, mode='r:')
+        except (tarfile.TarError, OSError):
+            return 0, 0
+        while True:
+            try:
+                member = tf.next()
+            except (tarfile.TarError, OSError):
+                break
+            if member is None:
+                break
+            data_end = member.offset_data
+            if member.isreg():
+                data_end += -(-member.size // tarfile.BLOCKSIZE) * tarfile.BLOCKSIZE
+            if data_end > file_size:
+                break
+            end = data_end
+            n += 1
+    return end, n
+
+
+def salvage_tmp_chunks(tar_dir):
+    """Turn temp chunks left by an interrupted run into real chunks.
+
+    Each temp chunk is cut back to its last whole member, ended with the two
+    zero blocks that mark the end of a tar, and renamed to the next chunk
+    number. Temp chunks with no whole member are deleted. This never loses
+    data: files are only moved to trash after phase 1 verifies them against
+    the salvaged chunk.
+
+    Not safe while another tarverify is writing to the same tar_dir.
+    """
+    if not os.path.isdir(tar_dir):
+        return
+    tmps = sorted(e for e in os.listdir(tar_dir)
+                  if e.startswith(TMP_PREFIX) and e.endswith('.tar'))
+    for entry in tmps:
+        path = os.path.join(tar_dir, entry)
+        end, n = _complete_prefix_length(path)
+        if n == 0:
+            print("SALVAGE_EMPTY", path)
+            os.unlink(path)
+            continue
+        with open(path, 'r+b') as fh:
+            fh.truncate(end)
+            fh.seek(end)
+            fh.write(b'\0' * (2 * tarfile.BLOCKSIZE))
+            fh.flush()
+            os.fsync(fh.fileno())
+        final = os.path.join(tar_dir, CHUNK_FMT.format(next_chunk_number(tar_dir)))
+        os.rename(path, final)
+        print("SALVAGE", path, "->", final, f"({n} members)")
+
+
 def phase1_verify(tar_dir, trash_dir, input_dirs, timeout, start_time,
                   no_prefix=False):
     for chunk_path in get_chunks(tar_dir):
@@ -223,17 +310,14 @@ def phase1_verify(tar_dir, trash_dir, input_dirs, timeout, start_time,
         except (tarfile.TarError, OSError):
             continue
         try:
-            member = tf.next()
-            while member:
+            for member in iter_members(tf, chunk_path):
                 if timeout_exceeded(timeout, start_time):
                     return False
 
                 disk_path = resolve_disk_path(member.name, input_dirs, no_prefix)
                 if disk_path is None:
-                    member = tf.next()
                     continue
                 if not os.path.lexists(disk_path):
-                    member = tf.next()
                     continue
                 if verify_member(tf, member, disk_path):
                     if member.isfile() or member.issym():
@@ -241,7 +325,6 @@ def phase1_verify(tar_dir, trash_dir, input_dirs, timeout, start_time,
                         move_to_trash(disk_path, trash_dir)
                 else:
                     print("FAIL_VERIFY", member.name)
-                member = tf.next()
         finally:
             tf.close()
     return True
@@ -295,8 +378,7 @@ def phase2_append(tar_dir, trash_dir, input_dirs, timeout, start_time,
 
                 for f in filenames:
                     if timeout_exceeded(timeout, start_time):
-                        _flush_chunk(tf, tmp_path, current_size, tar_dir,
-                                     chunk_num)
+                        # the finally clause below flushes the chunk
                         return (False, any_added)
                     full_f = os.path.join(dirpath, f)
                     arcname = make_arcname(full_f, input_dir, no_prefix)
@@ -317,7 +399,7 @@ def phase2_append(tar_dir, trash_dir, input_dirs, timeout, start_time,
 
 
 def _open_temp_tar(tar_dir):
-    fd, tmp_path = tempfile.mkstemp(dir=tar_dir, prefix='.tmp_chunk_',
+    fd, tmp_path = tempfile.mkstemp(dir=tar_dir, prefix=TMP_PREFIX,
                                      suffix='.tar')
     os.close(fd)
     tf = tarfile.open(tmp_path, 'w', format=PAX_FORMAT)
@@ -386,6 +468,8 @@ def main(argv=None):
             seen[base] = d
 
     os.makedirs(trash_dir, exist_ok=True)
+
+    salvage_tmp_chunks(tar_dir)
 
     ok1 = phase1_verify(tar_dir, trash_dir, input_dirs, timeout, start_time,
                         args.no_prefix)
