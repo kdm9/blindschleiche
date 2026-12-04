@@ -1571,8 +1571,11 @@ class TestSubprocessIntegration:
         extracted = os.path.join(extract_dir, rel, 'large_4gib.bin')
         assert os.path.getsize(extracted) == size
 
+        # verified straight after archiving, so the original is now in trash
+        assert not os.path.exists(large_path)
+        trashed = os.path.join(trash, rel, 'large_4gib.bin')
         bufsize = 1024 * 1024
-        with open(large_path, 'rb') as a_fh, open(extracted, 'rb') as b_fh:
+        with open(trashed, 'rb') as a_fh, open(extracted, 'rb') as b_fh:
             identical = True
             offset = 0
             while True:
@@ -2099,12 +2102,16 @@ class TestNoPrefix:
         tar = os.path.join(tmp_path, 'tar')
         trash = os.path.join(tmp_path, 'trash')
         src = os.path.join(tmp_path, 'test')
-        _write_file(os.path.join(src, 'f'), 'x')
-        assert self._run('-f', tar, '-t', trash, src) == 3
+        f = os.path.join(src, 'f')
+        _write_file(f, 'x')
+        os.makedirs(tar)
+        # a chunk as made without --no-prefix (absolute-prefixed member)
+        _make_tar(os.path.join(tar, 'chunk_0000.tar'), [(f.lstrip('/'), f)])
         # absolute-prefixed members don't resolve under --no-prefix,
-        # so the file is kept and archived again
+        # so the file is not verified against chunk_0000 but archived again
         assert self._run('-f', tar, '-t', trash, '--no-prefix', src) == 3
-        assert os.path.exists(os.path.join(src, 'f'))
+        names = [m.name for m in _tar_members(os.path.join(tar, 'chunk_0001.tar'))]
+        assert names == ['test/f']
 
     def test_duplicate_basenames_rejected(self, tmp_path):
         tar = os.path.join(tmp_path, 'tar')
